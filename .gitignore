@@ -1,0 +1,23 @@
+# Virtual environment
+.venv/
+
+# Secrets: never commit real credentials
+.env
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Jupyter checkpoints
+.ipynb_checkpoints/
+
+# Excel temporary lock files
+~$*
+
+# Logs (generated at runtime)
+logs/*.log
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.vscode/
