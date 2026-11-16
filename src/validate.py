@@ -80,3 +80,140 @@ def validate_keys_and_required(data):
         issues += check_foreign_key(data[name], name, "Habit_ID", master_ids, "invalid_habit_id")
 
     return issues_to_frame(issues)
+TYPE_RULES = [
+    ("habit_master", "Daily_Target", "number"),
+    ("habit_master", "Start_Date", "date"),
+    ("habit_master", "End_Date", "date"),
+    ("habit_log", "Date", "date"),
+    ("habit_log", "Target_Value", "number"),
+    ("habit_log", "Actual_Value", "number"),
+    ("habit_log", "Completion_Percentage", "number"),
+    ("wellness", "Date", "date"),
+    ("wellness", "Sleep_Hours", "number"),
+    ("wellness", "Mood_Score", "number"),
+    ("wellness", "Energy_Score", "number"),
+    ("wellness", "Stress_Score", "number"),
+    ("wellness", "Water_Intake_L", "number"),
+    ("wellness", "Screen_Time_Hours", "number"),
+    ("wellness", "Exercise_Minutes", "number"),
+    ("wellness", "Study_Hours", "number"),
+    ("goals", "Goal_Start_Date", "date"),
+    ("goals", "Goal_End_Date", "date"),
+    ("goals", "Target_Value", "number"),
+    ("reflection", "Date", "date"),
+    ("reflection", "Overall_Rating", "number"),
+]
+
+LIST_RULES = [
+    ("habit_master", "Target_Direction", "Target_Direction"),
+    ("habit_master", "Habit_Type", "Habit_Type"),
+    ("habit_master", "Frequency", "Frequency"),
+    ("habit_master", "Priority", "Priority"),
+    ("habit_master", "Is_Active", "Is_Active"),
+    ("habit_log", "Direction", "Target_Direction"),
+    ("schedule", "Day", "Day"),
+    ("schedule", "Is_Scheduled", "Is_Scheduled"),
+    ("goals", "Period", "Period"),
+    ("goals", "Unit", "Goal_Unit"),
+    ("goals", "Goal_Status", "Goal_Status"),
+]
+
+STATUS_VALUES = ["Completed", "Partial", "Missed", "Not Logged"]
+
+# (sheet, column, low, high, low_is_strict)
+RANGE_RULES = [
+    ("habit_master", "Daily_Target", 0, None, True),
+    ("habit_log", "Target_Value", 0, None, True),
+    ("habit_log", "Actual_Value", 0, None, False),
+    ("habit_log", "Completion_Percentage", 0, 1, False),
+    ("wellness", "Sleep_Hours", 0, 24, False),
+    ("wellness", "Mood_Score", 1, 5, False),
+    ("wellness", "Energy_Score", 1, 5, False),
+    ("wellness", "Stress_Score", 1, 5, False),
+    ("wellness", "Water_Intake_L", 0, 10, False),
+    ("wellness", "Screen_Time_Hours", 0, 24, False),
+    ("wellness", "Exercise_Minutes", 0, 1440, False),
+    ("wellness", "Study_Hours", 0, 24, False),
+    ("goals", "Target_Value", 1, None, False),
+    ("reflection", "Overall_Rating", 1, 5, False),
+]
+
+
+def check_types(df, sheet, column, kind):
+    issues = []
+    present = df[column].notna()
+    if kind == "date" and pd.api.types.is_numeric_dtype(df[column]):
+        bad_index = df.index[present]          # a plain number is not a date
+    else:
+        if kind == "date":
+            converted = pd.to_datetime(df[column], errors="coerce")
+        else:
+            converted = pd.to_numeric(df[column], errors="coerce")
+        bad_index = df.index[present & converted.isna()]
+    for idx in bad_index:
+        issues.append(make_issue("invalid_type", "ERROR", sheet, idx, column,
+                                 df.loc[idx, column], f"Value cannot be read as a {kind}"))
+    return issues
+
+
+def check_allowed(df, sheet, column, allowed, check_name):
+    issues = []
+    allowed = set(allowed)
+    present = df[column].notna()
+    bad = df.loc[present & ~df[column].isin(allowed), column]
+    for idx, value in bad.items():
+        issues.append(make_issue(check_name, "ERROR", sheet, idx, column, value,
+                                 "Value is not in the allowed list"))
+    return issues
+
+
+def check_range(df, sheet, column, low=None, high=None, low_strict=False):
+    issues = []
+    values = pd.to_numeric(df[column], errors="coerce")
+    too_low = pd.Series(False, index=df.index)
+    too_high = pd.Series(False, index=df.index)
+    if low is not None:
+        too_low = (values <= low) if low_strict else (values < low)
+    if high is not None:
+        too_high = values > high
+    for idx in df.index[too_low | too_high]:
+        issues.append(make_issue("out_of_range", "ERROR", sheet, idx, column,
+                                 df.loc[idx, column],
+                                 f"Value outside the allowed range (low={low}, high={high})"))
+    return issues
+
+
+def check_unscheduled(log, schedule):
+    issues = []
+    off_days = set(zip(schedule.loc[schedule["Is_Scheduled"] == "No", "Habit_ID"],
+                       schedule.loc[schedule["Is_Scheduled"] == "No", "Day"]))
+    weekday = pd.to_datetime(log["Date"], errors="coerce").dt.day_name()
+    for idx, habit, day in zip(log.index, log["Habit_ID"], weekday):
+        if (habit, day) in off_days:
+            issues.append(make_issue("unscheduled_entry", "ERROR", "habit_log", idx,
+                                     "Habit_ID, Date", f"{habit} | {day}",
+                                     "A log row exists on a day this habit is not scheduled"))
+    return issues
+
+
+def validate_rules(data):
+    issues = []
+    for sheet, column, kind in TYPE_RULES:
+        issues += check_types(data[sheet], sheet, column, kind)
+
+    lists = data["lists"]
+    for sheet, column, list_column in LIST_RULES:
+        issues += check_allowed(data[sheet], sheet, column,
+                                lists[list_column].dropna(), "invalid_category")
+    issues += check_allowed(data["habit_log"], "habit_log", "Status", STATUS_VALUES, "invalid_status")
+
+    for sheet, column, low, high, strict in RANGE_RULES:
+        issues += check_range(data[sheet], sheet, column, low, high, strict)
+
+    issues += check_unscheduled(data["habit_log"], data["schedule"])
+    return issues_to_frame(issues)
+
+
+def validate_all(data):
+    frames = [f for f in (validate_keys_and_required(data), validate_rules(data)) if not f.empty]
+    return pd.concat(frames, ignore_index=True) if frames else issues_to_frame([])
