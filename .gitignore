@@ -21,3 +21,6 @@ logs/*.log
 .DS_Store
 Thumbs.db
 .vscode/
+# Personal data and workbook backups: never commit
+*.xlsx
+data/
