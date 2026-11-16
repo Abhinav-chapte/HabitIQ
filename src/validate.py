@@ -1,5 +1,8 @@
-import pandas as pd
+from datetime import datetime
+from pathlib import Path
 
+import numpy as np
+import pandas as pd
 ISSUE_COLUMNS = ["check", "severity", "sheet", "excel_row", "column", "value", "message"]
 
 REQUIRED_COLUMNS = {
@@ -214,6 +217,123 @@ def validate_rules(data):
     return issues_to_frame(issues)
 
 
+def get_tolerance(lists):
+    row = lists.loc[lists["Setting"] == "Partial_Tolerance", "Value"]
+    if row.empty or pd.isna(row.iloc[0]) or float(row.iloc[0]) <= 0:
+        raise ValueError("Partial_Tolerance must be a positive number in 07_Lists_Settings")
+    return float(row.iloc[0])
+
+
+def check_status_and_percentage(log, tolerance):
+    issues = []
+    actual = pd.to_numeric(log["Actual_Value"], errors="coerce")
+    target = pd.to_numeric(log["Target_Value"], errors="coerce")
+    at_least = log["Direction"] == "At Least"
+    at_most = log["Direction"] == "At Most"
+
+    expected_status = pd.Series(np.select(
+        [actual.isna(),
+         at_least & (actual >= target),
+         at_least & (actual > 0),
+         at_least,
+         at_most & (actual <= target),
+         at_most & (actual <= target + tolerance),
+         at_most],
+        ["Not Logged", "Completed", "Partial", "Missed",
+         "Completed", "Partial", "Missed"],
+        default="Unknown"), index=log.index)
+
+    status_bad = (log["Status"] != expected_status) & (expected_status != "Unknown")
+    for idx in log.index[status_bad]:
+        issues.append(make_issue("status_mismatch", "ERROR", "habit_log", idx, "Status",
+                                 log.loc[idx, "Status"],
+                                 f"Status does not follow the rule; expected {expected_status[idx]!r}"))
+
+    expected_pct = pd.Series(np.nan, index=log.index)
+    expected_pct.loc[at_least] = (actual / target).clip(upper=1)
+    expected_pct.loc[at_most] = ((target + tolerance - actual) / tolerance).clip(lower=0, upper=1)
+    stored_pct = pd.to_numeric(log["Completion_Percentage"], errors="coerce")
+
+    same = np.isclose(expected_pct, stored_pct, atol=1e-6, equal_nan=True)
+    pct_bad = pd.Series(~same, index=log.index) & (at_least | at_most)
+    for idx in log.index[pct_bad]:
+        issues.append(make_issue("percentage_mismatch", "ERROR", "habit_log", idx,
+                                 "Completion_Percentage", log.loc[idx, "Completion_Percentage"],
+                                 f"Percentage does not follow the rule; expected {expected_pct[idx]}"))
+    return issues
+
+
+def check_log_lookups(log, master):
+    issues = []
+    ref = master.drop_duplicates("Habit_ID")[["Habit_ID", "Daily_Target", "Unit", "Target_Direction"]]
+    m = log.merge(ref, on="Habit_ID", how="left", suffixes=("", "_master"))
+    m.index = log.index
+    for col, master_col in [("Target_Value", "Daily_Target"),
+                            ("Unit", "Unit_master"),
+                            ("Direction", "Target_Direction")]:
+        bad = m[master_col].notna() & (m[col] != m[master_col])
+        for idx in m.index[bad]:
+            issues.append(make_issue("lookup_mismatch", "ERROR", "habit_log", idx, col,
+                                     m.loc[idx, col],
+                                     f"Does not match the master value {m.loc[idx, master_col]!r}"))
+    return issues
+
+
+def check_habit_dates(log, master):
+    issues = []
+    master = master.drop_duplicates("Habit_ID").set_index("Habit_ID")
+    starts = pd.to_datetime(master["Start_Date"], errors="coerce")
+    ends = pd.to_datetime(master["End_Date"], errors="coerce")
+    dates = pd.to_datetime(log["Date"], errors="coerce")
+    first_day = pd.to_datetime(log["Habit_ID"].map(starts), errors="coerce")
+    last_day = pd.to_datetime(log["Habit_ID"].map(ends), errors="coerce")
+    outside = (dates < first_day) | (dates > last_day)
+    for idx in log.index[outside]:
+        issues.append(make_issue("outside_habit_dates", "ERROR", "habit_log", idx, "Date",
+                                 log.loc[idx, "Date"],
+                                 "Date is before the habit's Start_Date or after its End_Date"))
+    return issues
+
+
+def check_date_coverage(data):
+    issues = []
+    dates = {name: pd.to_datetime(data[name]["Date"], errors="coerce")
+             for name in ["habit_log", "wellness", "reflection"]}
+    for sheet, other in [("wellness", "reflection"), ("reflection", "wellness"), ("habit_log", "wellness")]:
+        other_dates = set(dates[other].dropna())
+        for idx, d in dates[sheet].items():
+            if pd.notna(d) and d not in other_dates:
+                issues.append(make_issue("date_without_match", "WARNING", sheet, idx, "Date", d,
+                                         f"No row for this date in the {other} sheet"))
+    return issues
+
+
+def validate_consistency(data):
+    tolerance = get_tolerance(data["lists"])
+    issues = []
+    issues += check_status_and_percentage(data["habit_log"], tolerance)
+    issues += check_log_lookups(data["habit_log"], data["habit_master"])
+    issues += check_habit_dates(data["habit_log"], data["habit_master"])
+    issues += check_date_coverage(data)
+    return issues_to_frame(issues)
+
+
 def validate_all(data):
-    frames = [f for f in (validate_keys_and_required(data), validate_rules(data)) if not f.empty]
+    stages = (validate_keys_and_required(data), validate_rules(data), validate_consistency(data))
+    frames = [f for f in stages if not f.empty]
     return pd.concat(frames, ignore_index=True) if frames else issues_to_frame([])
+
+
+def summarize_issues(issues):
+    if issues.empty:
+        return pd.Series(dtype="int64", name="issues")
+    return issues.groupby(["severity", "check"]).size().rename("issues")
+
+
+def save_issue_log(issues, folder, label="run", run_time=None):
+    run_time = run_time or datetime.now()
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"data_quality_{label}_{run_time:%Y%m%d_%H%M%S}.csv"
+    issues.to_csv(path, index=False)
+    return path

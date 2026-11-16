@@ -24,3 +24,4 @@ Thumbs.db
 # Personal data and workbook backups: never commit
 *.xlsx
 data/
+logs/*.csv
