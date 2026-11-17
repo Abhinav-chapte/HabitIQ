@@ -1,0 +1,149 @@
+import argparse
+import logging
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import pandas as pd
+
+from src import calculate_kpis as kpi
+from src import transform
+from src.clean import clean_workbook, save_cleaning_log
+from src.extract import WORKBOOK_PATH, extract_workbook
+from src.validate import save_issue_log, summarize_issues, validate_all
+
+ROOT = Path(__file__).resolve().parents[1]
+PROCESSED = ROOT / "data" / "processed"
+LOGS = ROOT / "logs"
+EXIT_CODES = {"SUCCESS": 0, "BLOCKED": 1, "FAILED": 2}
+
+logger = logging.getLogger("habitiq")
+
+
+class DataQualityStop(Exception):
+    """Errors remain after cleaning, so no outputs may be published."""
+
+
+def setup_logging(run_time):
+    LOGS.mkdir(parents=True, exist_ok=True)
+    for handler in list(logger.handlers):
+        handler.close()
+        logger.removeHandler(handler)
+    logger.setLevel(logging.INFO)
+    formatter = logging.Formatter("%(asctime)s | %(levelname)-7s | %(message)s")
+    handlers = [
+        logging.FileHandler(LOGS / f"etl_{run_time:%Y%m%d_%H%M%S}.log", encoding="utf-8"),
+        logging.StreamHandler(sys.stdout),
+    ]
+    for handler in handlers:
+        handler.setFormatter(formatter)
+        logger.addHandler(handler)
+
+
+def build_outputs(cleaned, as_of):
+    habit_log = cleaned["habit_log"]
+    dim_date = transform.build_dim_date(habit_log["Date"].min(), habit_log["Date"].max(), as_of)
+    fact = transform.build_habit_fact(cleaned, dim_date)
+    overall = (kpi.calculate_overall_kpis(fact)
+               .rename("Value").rename_axis("Measure").reset_index())
+    return {
+        "dim_habit": cleaned["habit_master"],
+        "dim_date": dim_date,
+        "dim_habit_schedule": cleaned["schedule"],
+        "fact_habit_log": fact,
+        "fact_wellness": cleaned["wellness"],
+        "fact_goals": cleaned["goals"],
+        "fact_reflection": cleaned["reflection"],
+        "daily_performance": transform.build_daily_performance(fact, dim_date),
+        "weekly_performance": transform.build_weekly_performance(fact),
+        "monthly_performance": transform.build_monthly_performance(fact),
+        "habit_kpis": kpi.calculate_habit_kpis(fact),
+        "goal_progress": kpi.calculate_goal_progress(cleaned["goals"], fact, as_of),
+        "wellness_averages": kpi.calculate_wellness_averages(cleaned["wellness"]),
+        "overall_kpis": overall,
+    }
+
+
+def write_outputs(outputs, folder):
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, df in outputs.items():
+        temp = folder / f"{name}.csv.tmp"
+        df.to_csv(temp, index=False)
+        temp.replace(folder / f"{name}.csv")
+
+
+def append_history(row):
+    path = LOGS / "etl_run_history.csv"
+    pd.DataFrame([row]).to_csv(path, mode="a", header=not path.exists(), index=False)
+
+
+def run_pipeline(workbook_path=WORKBOOK_PATH, as_of=None, output_dir=PROCESSED):
+    started = datetime.now()
+    setup_logging(started)
+    stats = {"raw_issues": 0, "cleaning_changes": 0, "remaining_errors": 0,
+             "warnings": 0, "files_written": 0}
+    status, message, as_of_text = "FAILED", "", str(as_of)
+    try:
+        as_of = pd.Timestamp(as_of) if as_of else pd.Timestamp.today().normalize()
+        as_of_text = str(as_of.date())
+        logger.info("Run started | workbook=%s | as_of=%s", workbook_path, as_of_text)
+
+        data = extract_workbook(workbook_path)
+        logger.info("Extract: %d sheets, %d rows in total",
+                    len(data), sum(len(df) for df in data.values()))
+
+        raw_issues = validate_all(data)
+        stats["raw_issues"] = len(raw_issues)
+        logger.info("Validate (raw data): %d issues", len(raw_issues))
+        if len(raw_issues):
+            logger.info("\n%s", summarize_issues(raw_issues).to_string())
+            logger.info("Saved %s", save_issue_log(raw_issues, LOGS, "raw", started).name)
+
+        cleaned, changes = clean_workbook(data)
+        stats["cleaning_changes"] = len(changes)
+        logger.info("Clean: %d changes recorded", len(changes))
+        if len(changes):
+            logger.info("Saved %s", save_cleaning_log(changes, LOGS, started).name)
+
+        issues = validate_all(cleaned)
+        errors = issues[issues["severity"] == "ERROR"]
+        stats["remaining_errors"] = len(errors)
+        stats["warnings"] = len(issues) - len(errors)
+        logger.info("Validate (cleaned data): %d errors, %d warnings",
+                    stats["remaining_errors"], stats["warnings"])
+        if len(issues):
+            save_issue_log(issues, LOGS, "after_cleaning", started)
+        if len(errors):
+            raise DataQualityStop(
+                f"{len(errors)} ERROR issue(s) remain after cleaning; no outputs were written")
+
+        outputs = build_outputs(cleaned, as_of)
+        write_outputs(outputs, output_dir)
+        stats["files_written"] = len(outputs)
+        logger.info("Transform and KPIs done; %d files written to %s", len(outputs), output_dir)
+        status = "SUCCESS"
+    except DataQualityStop as exc:
+        status, message = "BLOCKED", str(exc)
+        logger.error(message)
+    except Exception as exc:
+        status, message = "FAILED", f"{type(exc).__name__}: {exc}"
+        logger.exception("Unexpected error")
+    finally:
+        seconds = round((datetime.now() - started).total_seconds(), 1)
+        logger.info("Run finished | status=%s | %.1f s", status, seconds)
+        append_history({"run_time": started.strftime("%Y-%m-%d %H:%M:%S"), "status": status,
+                        "as_of": as_of_text, **stats, "seconds": seconds, "message": message})
+    return status
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Run the HabitIQ ETL pipeline")
+    parser.add_argument("--as-of", help="Cut-off date, YYYY-MM-DD (default: today)")
+    parser.add_argument("--workbook", default=str(WORKBOOK_PATH), help="Path to the Excel workbook")
+    args = parser.parse_args(argv)
+    return EXIT_CODES[run_pipeline(args.workbook, args.as_of)]
+
+
+if __name__ == "__main__":
+    sys.exit(main())
