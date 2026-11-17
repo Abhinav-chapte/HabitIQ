@@ -41,3 +41,56 @@ def build_daily_performance(fact, dim_date):
                                       on="Date", how="left", validate="one_to_one")
     daily.loc[~daily["Is_Due"], "Logging_Consistency"] = np.nan
     return daily
+
+
+def build_period_performance(fact, period_col):
+    counts = (pd.crosstab(fact[period_col], fact["Status"])
+              .reindex(columns=STATUS_ORDER, fill_value=0)
+              .rename(columns={"Not Logged": "Not_Logged"}))
+    out = counts.copy()
+    out["Scheduled"] = out.sum(axis=1)
+    out["Due"] = (fact[fact["Is_Due"]].groupby(period_col).size()
+                  .reindex(out.index, fill_value=0))
+    out["Logged"] = out["Completed"] + out["Partial"] + out["Missed"]
+    out["Completion_Rate"] = out["Completed"] / out["Logged"].where(out["Logged"] > 0)
+    out["Logging_Consistency"] = out["Logged"] / out["Due"].where(out["Due"] > 0)
+    out["Avg_Completion_Pct"] = fact.groupby(period_col)["Completion_Percentage"].mean()
+    return out.reset_index()
+
+
+def build_weekly_performance(fact):
+    return build_period_performance(fact, "Week_Start")
+
+
+def build_monthly_performance(fact):
+    f = fact.assign(Month_Start=fact["Date"].dt.to_period("M").dt.to_timestamp())
+    return build_period_performance(f, "Month_Start")
+
+
+def streak_lengths(statuses, break_on_not_logged=False):
+    longest = current = 0
+    for s in statuses:
+        if s == "Completed":
+            current += 1
+            longest = max(longest, current)
+        elif s in ("Partial", "Missed"):
+            current = 0
+        elif s == "Not Logged" and break_on_not_logged:
+            current = 0
+    return current, longest
+
+
+def build_streaks(fact, break_on_not_logged=False):
+    due = fact[fact["Is_Due"]].sort_values(["Habit_ID", "Date"])
+    rows = []
+    for habit_id in sorted(fact["Habit_ID"].unique()):
+        g = due[due["Habit_ID"] == habit_id]
+        current, longest = streak_lengths(g["Status"], break_on_not_logged)
+        rows.append({
+            "Habit_ID": habit_id,
+            "Habit_Name": fact.loc[fact["Habit_ID"] == habit_id, "Habit_Name"].iloc[0],
+            "Current_Streak": current,
+            "Longest_Streak": longest,
+            "Not_Logged_Due": int((g["Status"] == "Not Logged").sum()),
+        })
+    return pd.DataFrame(rows)
