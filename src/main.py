@@ -10,6 +10,7 @@ from src import calculate_kpis as kpi
 from src import transform
 from src.clean import clean_workbook, save_cleaning_log
 from src.extract import WORKBOOK_PATH, extract_workbook
+from src.load import load_all
 from src.validate import save_issue_log, summarize_issues, validate_all
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -75,14 +76,20 @@ def write_outputs(outputs, folder):
 
 def append_history(row):
     path = LOGS / "etl_run_history.csv"
+    header = ",".join(row.keys())
+    if path.exists():
+        content = path.read_text(encoding="utf-8")
+        first_line = content.splitlines()[0] if content else ""
+        if first_line != header:  # the columns changed: keep the old file, start a new one
+            path.replace(LOGS / f"etl_run_history_{datetime.now():%Y%m%d_%H%M%S}.csv")
     pd.DataFrame([row]).to_csv(path, mode="a", header=not path.exists(), index=False)
 
 
-def run_pipeline(workbook_path=WORKBOOK_PATH, as_of=None, output_dir=PROCESSED):
+def run_pipeline(workbook_path=WORKBOOK_PATH, as_of=None, output_dir=PROCESSED, load=True):
     started = datetime.now()
     setup_logging(started)
     stats = {"raw_issues": 0, "cleaning_changes": 0, "remaining_errors": 0,
-             "warnings": 0, "files_written": 0}
+             "warnings": 0, "files_written": 0, "rows_loaded": 0}
     status, message, as_of_text = "FAILED", "", str(as_of)
     try:
         as_of = pd.Timestamp(as_of) if as_of else pd.Timestamp.today().normalize()
@@ -122,6 +129,19 @@ def run_pipeline(workbook_path=WORKBOOK_PATH, as_of=None, output_dir=PROCESSED):
         write_outputs(outputs, output_dir)
         stats["files_written"] = len(outputs)
         logger.info("Transform and KPIs done; %d files written to %s", len(outputs), output_dir)
+
+        if load:
+            try:
+                loaded = load_all(output_dir)
+            except Exception as exc:
+                raise RuntimeError("Database load failed; the CSV files were written "
+                                   f"but the database was not changed ({type(exc).__name__})") from exc
+            stats["rows_loaded"] = int(loaded["csv_rows"].sum())
+            logger.info("Load: %d rows upserted into %d tables (%d new)",
+                        stats["rows_loaded"], len(loaded), int(loaded["new_rows"].sum()))
+            logger.info("\n%s", loaded.to_string(index=False))
+        else:
+            logger.info("Load skipped (--no-load)")
         status = "SUCCESS"
     except DataQualityStop as exc:
         status, message = "BLOCKED", str(exc)
@@ -141,8 +161,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Run the HabitIQ ETL pipeline")
     parser.add_argument("--as-of", help="Cut-off date, YYYY-MM-DD (default: today)")
     parser.add_argument("--workbook", default=str(WORKBOOK_PATH), help="Path to the Excel workbook")
+    parser.add_argument("--no-load", action="store_true",
+                        help="Write the CSV files but skip the database load")
     args = parser.parse_args(argv)
-    return EXIT_CODES[run_pipeline(args.workbook, args.as_of)]
+    return EXIT_CODES[run_pipeline(args.workbook, args.as_of, load=not args.no_load)]
 
 
 if __name__ == "__main__":
