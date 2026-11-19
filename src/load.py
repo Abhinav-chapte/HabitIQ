@@ -9,6 +9,7 @@ from src.database import get_engine
 ROOT = Path(__file__).resolve().parents[1]
 PROCESSED = ROOT / "data" / "processed"
 SCHEMA = "habitiq"
+ALLOWED_SCHEMAS = {"habitiq", "habitiq_demo"}
 YES_NO = {"Yes": True, "No": False}
 
 
@@ -84,23 +85,25 @@ def prepare_rows(df, spec):
             for row in prepared.to_dict("records")]
 
 
-def build_upsert(spec):
+def build_upsert(spec, schema=SCHEMA):
     columns = list(spec["columns"].values())
     keys = spec["keys"]
     insert_columns = ", ".join(columns)
     placeholders = ", ".join(f":{column}" for column in columns)
     updates = ", ".join(f"{column} = EXCLUDED.{column}" for column in columns if column not in keys)
     return text(
-        f"INSERT INTO {SCHEMA}.{spec['table']} ({insert_columns}) VALUES ({placeholders}) "
+        f"INSERT INTO {schema}.{spec['table']} ({insert_columns}) VALUES ({placeholders}) "
         f"ON CONFLICT ({', '.join(keys)}) DO UPDATE SET {updates}"
     )
 
 
-def count_rows(conn, table):
-    return conn.execute(text(f"SELECT count(*) FROM {SCHEMA}.{table}")).scalar_one()
+def count_rows(conn, table, schema=SCHEMA):
+    return conn.execute(text(f"SELECT count(*) FROM {schema}.{table}")).scalar_one()
 
 
-def load_all(csv_dir=PROCESSED, engine=None):
+def load_all(csv_dir=PROCESSED, engine=None, schema=SCHEMA):
+    if schema not in ALLOWED_SCHEMAS:
+        raise ValueError(f"Unknown schema: {schema}")
     csv_dir = Path(csv_dir)
     engine = engine or get_engine()
     prepared = []
@@ -113,10 +116,10 @@ def load_all(csv_dir=PROCESSED, engine=None):
     summary = []
     with engine.begin() as conn:  # one transaction: commit at the end, or roll back on any error
         for spec, rows in prepared:
-            before = count_rows(conn, spec["table"])
+            before = count_rows(conn, spec["table"], schema)
             if rows:
-                conn.execute(build_upsert(spec), rows)
-            after = count_rows(conn, spec["table"])
+                conn.execute(build_upsert(spec, schema), rows)
+            after = count_rows(conn, spec["table"], schema)
             if after != len(rows):
                 raise LoadError(
                     f"{spec['table']}: the table would hold {after} rows but the file has "
