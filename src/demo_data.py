@@ -48,7 +48,7 @@ def build_demo(cleaned, seed=SEED):
     tol_row = cleaned["lists"].loc[cleaned["lists"]["Setting"] == "Partial_Tolerance", "Value"]
     tolerance = float(tol_row.iloc[0])
     n = len(well)
-    weekend = (well["Date"].dt.dayofweek >= 5).to_numpy()
+    weekend = (well["Date"].dt.day_of_week >= 5).to_numpy()
 
     sleep = quarter(np.clip(rng.normal(7.2, 0.9, n), 4.5, 9.5))
     screen = quarter(np.clip(rng.normal(4.3, 1.2, n) + np.where(weekend, 0.8, 0), 1, 8))

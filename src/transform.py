@@ -7,7 +7,7 @@ STATUS_ORDER = ["Completed", "Partial", "Missed", "Not Logged"]
 def build_dim_date(start, end, as_of=None):
     as_of = pd.Timestamp(as_of) if as_of is not None else pd.Timestamp.today().normalize()
     dim = pd.DataFrame({"Date": pd.date_range(start, end, freq="D")})
-    dow = dim["Date"].dt.dayofweek
+    dow = dim["Date"].dt.day_of_week
     dim["Date_Key"] = dim["Date"].dt.strftime("%Y%m%d").astype(int)
     dim["Year"] = dim["Date"].dt.year
     dim["Month"] = dim["Date"].dt.month
