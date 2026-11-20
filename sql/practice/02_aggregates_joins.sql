@@ -54,3 +54,4 @@ SELECT count(*) AS dates, count(w.wellness_date) AS wellness_rows, count(w.sleep
 FROM habitiq.dim_date AS d
 LEFT JOIN habitiq.fact_wellness AS w ON w.wellness_date = d.full_date;
 -- 30 | 30 | 0
+    
