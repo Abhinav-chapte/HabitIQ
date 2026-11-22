@@ -362,3 +362,23 @@ ORDER BY screen_time_group;
 -- Correlation indicates association, not causation.
 -- The demo data has a deliberately constructed relationship.
 -- A small sample cannot establish a real-world causal effect.
+
+-- Q15. Recovery: how often is the next logged occurrence Completed, by the previous status?
+WITH logged AS (
+    SELECT habit_id, log_date, status
+    FROM habitiq_demo.vw_habit_log_enriched
+    WHERE is_due AND is_logged
+),
+pairs AS (
+    SELECT habit_id, log_date, status,
+           lag(status) OVER (PARTITION BY habit_id ORDER BY log_date) AS prev_status
+    FROM logged
+)
+SELECT prev_status,
+       count(*)                                     AS n_next,
+       count(*) FILTER (WHERE status = 'Completed') AS completed_next,
+       round(100.0 * count(*) FILTER (WHERE status = 'Completed') / count(*), 1) AS completed_pct
+FROM pairs
+WHERE prev_status IS NOT NULL
+GROUP BY prev_status
+ORDER BY prev_status;
