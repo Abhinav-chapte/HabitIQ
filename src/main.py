@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from src.alerts import send_failure_alert
 from src import calculate_kpis as kpi
 from src import transform
 from src.clean import clean_workbook, save_cleaning_log
@@ -154,6 +155,14 @@ def run_pipeline(workbook_path=WORKBOOK_PATH, as_of=None, output_dir=PROCESSED, 
         logger.info("Run finished | status=%s | %.1f s", status, seconds)
         append_history({"run_time": started.strftime("%Y-%m-%d %H:%M:%S"), "status": status,
                         "as_of": as_of_text, **stats, "seconds": seconds, "message": message})
+        try:
+            send_failure_alert(
+                status=status,
+                message=message,
+                run_time=started.strftime("%Y-%m-%d %H:%M:%S"),
+            )
+        except Exception:
+            logger.exception("Failure alert system encountered an unexpected error.")
     return status
 
 

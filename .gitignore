@@ -25,3 +25,7 @@ Thumbs.db
 *.xlsx
 data/
 logs/*.csv
+# Power BI files may contain a copy of the data. Only the demo build is published.
+powerbi/*.pbix
+!powerbi/*_DEMO.pbix
+logs/*.txt
