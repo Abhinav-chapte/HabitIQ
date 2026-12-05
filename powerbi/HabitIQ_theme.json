@@ -1,0 +1,15 @@
+
+{
+  "name": "HabitIQ",
+  "dataColors": [
+    "#2E7D32",
+    "#F9A825",
+    "#C62828",
+    "#9E9E9E",
+    "#1565C0",
+    "#6A1B9A"
+  ],
+  "background": "#FFFFFF",
+  "foreground": "#1F2937",
+  "tableAccent": "#1565C0"
+}
