@@ -1,4 +1,5 @@
-﻿import argparse
+﻿
+import argparse
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -12,6 +13,7 @@ from src.extract import WORKBOOK_PATH
 from src.load import ALLOWED_SCHEMAS, PROCESSED, TABLES
 
 ROOT = Path(__file__).resolve().parents[1]
+
 CSV_DIRS = {
     "habitiq": PROCESSED,
     "habitiq_demo": ROOT / "data" / "demo",
@@ -105,8 +107,11 @@ def check_last_run(history, now):
     )
 
     out.append(
-        result("PASS" if failures == 0 else level,
-               "consecutive failed runs", str(failures))
+        result(
+            "PASS" if failures == 0 else level,
+            "consecutive failed runs",
+            str(failures),
+        )
     )
 
     return out
