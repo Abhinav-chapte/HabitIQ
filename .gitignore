@@ -29,3 +29,5 @@ logs/*.csv
 powerbi/*.pbix
 !powerbi/*_DEMO.pbix
 logs/*.txt
+# Personal weekly reports: never commit
+reports/weekly/habitiq/
