@@ -35,6 +35,19 @@ REPORTS = ROOT / "reports" / "weekly"
 MIN_LOGGED_FOR_RANKING = 3
 STALE_HOURS = 50
 
+CSV_COLUMNS = [
+    "habit_id",
+    "habit_name",
+    "scheduled",
+    "due",
+    "completed",
+    "partial",
+    "missed",
+    "logged",
+    "completion_rate",
+    "logging_consistency",
+]
+
 
 # ==================================================
 # 2. DATE AND FORMATTING HELPERS
@@ -64,13 +77,33 @@ def format_percentage(value) -> str:
     """Format a decimal rate as a percentage."""
     if pd.isna(value):
         return "N/A"
+
     return f"{float(value) * 100:.2f}%"
+
+
+def format_logging_consistency(value, logged) -> str:
+    """Return N/A when no entries were logged."""
+    if pd.isna(logged) or int(logged) == 0:
+        return "N/A"
+
+    return format_percentage(value)
+
+
+def format_percentage_point_change(current, previous) -> str:
+    """Format the difference between two decimal rates in percentage points."""
+    if pd.isna(current) or pd.isna(previous):
+        return "N/A"
+
+    change = (float(current) - float(previous)) * 100
+
+    return f"{change:+.2f} pp"
 
 
 def format_number(value, decimals=2) -> str:
     """Format a numeric value safely."""
     if pd.isna(value):
         return "N/A"
+
     return f"{float(value):.{decimals}f}"
 
 
@@ -78,6 +111,7 @@ def safe_value(value, default="N/A"):
     """Replace missing values with a readable default."""
     if pd.isna(value):
         return default
+
     return value
 
 
@@ -119,6 +153,22 @@ def fetch_inputs(engine, schema: str, week_start: date) -> dict:
             """),
             conn,
             params={"week_start": week_start}
+        )
+
+        # ------------------------------------------
+        # Previous week's summary
+        # ------------------------------------------
+
+        previous_week_start = week_start - timedelta(days=7)
+
+        previous_weekly = pd.read_sql_query(
+            text(f"""
+                SELECT *
+                FROM {schema}.vw_weekly_performance
+                WHERE week_start = :week_start
+            """),
+            conn,
+            params={"week_start": previous_week_start}
         )
 
         # ------------------------------------------
@@ -193,6 +243,7 @@ def fetch_inputs(engine, schema: str, week_start: date) -> dict:
     return {
         "as_of": as_of,
         "weekly": weekly,
+        "previous_weekly": previous_weekly,
         "habits": habits,
         "goals": goals,
         "wellness": wellness,
@@ -234,8 +285,10 @@ def calculate_habit_metrics(habits: pd.DataFrame) -> pd.DataFrame:
         )
 
         not_logged = int(
-            ((group["is_due"] == True) &
-             (group["is_logged"] == False)).sum()
+            (
+                (group["is_due"] == True)
+                & (group["is_logged"] == False)
+            ).sum()
         )
 
         avg_completion = (
@@ -262,15 +315,19 @@ def calculate_habit_metrics(habits: pd.DataFrame) -> pd.DataFrame:
     # completion_rate = completed / logged
     # logging_consistency = logged / due
     # This query includes due entries only, so scheduled == due.
+
     result["completion_rate"] = (
-        result["completed"] / result["logged"].where(result["logged"] > 0)
+        result["completed"]
+        / result["logged"].where(result["logged"] > 0)
     )
 
     result["logging_consistency"] = (
-        result["logged"] / result["scheduled"].where(result["scheduled"] > 0)
+        result["logged"]
+        / result["scheduled"].where(result["scheduled"] > 0)
     )
 
     # Rank only habits with at least 3 logged occurrences.
+
     eligible = result["logged"] >= MIN_LOGGED_FOR_RANKING
 
     result["rank"] = pd.NA
@@ -401,6 +458,7 @@ def build_report(
 ):
 
     weekly = inputs["weekly"]
+    previous_weekly = inputs["previous_weekly"]
     goals = inputs["goals"]
     streaks = inputs["streaks"]
     wellness = inputs["wellness"]
@@ -457,7 +515,7 @@ def build_report(
 
     lines.append(
         f"- Logging consistency: "
-        f"{format_percentage(summary['logging_consistency'])}"
+        f"{format_logging_consistency(summary['logging_consistency'], summary['logged'])}"
     )
 
     lines.append(
@@ -475,10 +533,116 @@ def build_report(
     lines.append("")
 
     # ----------------------------------------------
+    # Week-over-week comparison
+    # ----------------------------------------------
+
+    lines.append("## 2. Week-over-Week Comparison")
+    lines.append("")
+
+    if previous_weekly.empty:
+        lines.append("No previous-week data is available for comparison.")
+
+    else:
+        previous = previous_weekly.iloc[0]
+
+        lines.append(
+            f"Previous week: "
+            f"{week_start - timedelta(days=7)} to "
+            f"{week_start - timedelta(days=1)}"
+        )
+
+        lines.append("")
+
+        lines.append("| Metric | Previous Week | Current Week | Change |")
+        lines.append("|---|---:|---:|---:|")
+
+        count_metrics = [
+            ("Scheduled", "scheduled"),
+            ("Logged", "logged"),
+            ("Completed", "completed"),
+            ("Partial", "partial"),
+            ("Missed", "missed"),
+            ("Not logged", "not_logged"),
+        ]
+
+        for label, column in count_metrics:
+
+            if is_complete:
+                change = int(summary[column]) - int(previous[column])
+                change_text = f"{change:+d}"
+
+            else:
+                change_text = "N/A (partial week)"
+
+            lines.append(
+                f"| {label} | {int(previous[column])} | "
+                f"{int(summary[column])} | {change_text} |"
+            )
+
+        rate_metrics = [
+            ("Completion rate", "completion_rate"),
+            ("Logging consistency", "logging_consistency"),
+            ("Average completion", "avg_completion_pct"),
+        ]
+
+        for label, column in rate_metrics:
+
+            previous_value = previous[column]
+            current_value = summary[column]
+
+            if column == "logging_consistency":
+
+                previous_display = format_logging_consistency(
+                    previous_value, previous["logged"]
+                )
+
+                current_display = format_logging_consistency(
+                    current_value, summary["logged"]
+                )
+
+                if (
+                    int(previous["logged"]) == 0
+                    or int(summary["logged"]) == 0
+                ):
+                    change_text = "N/A"
+
+                else:
+                    change_text = format_percentage_point_change(
+                        current_value, previous_value
+                    )
+
+            else:
+
+                previous_display = format_percentage(previous_value)
+                current_display = format_percentage(current_value)
+
+                change_text = format_percentage_point_change(
+                    current_value, previous_value
+                )
+
+            lines.append(
+                f"| {label} | "
+                f"{previous_display} | "
+                f"{current_display} | "
+                f"{change_text} |"
+            )
+
+        lines.append("")
+
+        if not is_complete:
+            lines.append(
+                "> Count changes are not compared because the current "
+                "week is incomplete. Percentage-point changes are "
+                "shown as partial-to-complete week comparisons."
+            )
+
+            lines.append("")
+
+    # ----------------------------------------------
     # Habit performance
     # ----------------------------------------------
 
-    lines.append("## 2. Habit-Level Performance")
+    lines.append("## 3. Habit-Level Performance")
     lines.append("")
 
     if habit_metrics.empty:
@@ -530,12 +694,14 @@ def build_report(
     # Goals
     # ----------------------------------------------
 
-    lines.append("## 3. Goal Progress")
+    lines.append("## 4. Goal Progress")
     lines.append("")
+
     lines.append(
         "> These are full goal-period totals for goals whose date ranges "
         "overlap this reporting week; they are not week-only totals."
     )
+
     lines.append("")
 
     if goals.empty:
@@ -572,7 +738,7 @@ def build_report(
     # Missing entries
     # ----------------------------------------------
 
-    lines.append("## 4. Entries Requiring Attention")
+    lines.append("## 5. Entries Requiring Attention")
     lines.append("")
 
     if habit_metrics.empty:
@@ -610,7 +776,7 @@ def build_report(
     # Wellness
     # ----------------------------------------------
 
-    lines.append("## 5. Wellness Summary")
+    lines.append("## 6. Wellness Summary")
     lines.append("")
 
     wellness_summary = build_wellness_summary(wellness)
@@ -638,7 +804,7 @@ def build_report(
     # Streaks
     # ----------------------------------------------
 
-    lines.append("## 6. Habit Streaks")
+    lines.append("## 7. Habit Streaks")
     lines.append("")
 
     if streaks.empty:
@@ -682,7 +848,7 @@ def build_report(
     # Data freshness
     # ----------------------------------------------
 
-    lines.append("## 7. Data Freshness")
+    lines.append("## 8. Data Freshness")
     lines.append("")
 
     lines.append(last_run_line(now))
@@ -692,7 +858,7 @@ def build_report(
     # Interpretation notes
     # ----------------------------------------------
 
-    lines.append("## 8. Interpretation Notes")
+    lines.append("## 9. Interpretation Notes")
     lines.append("")
 
     if not is_complete:
@@ -736,7 +902,41 @@ def build_report(
 
 
 # ==================================================
-# 8. COMMAND-LINE ARGUMENTS
+# 8. CSV REPORT GENERATION
+# ==================================================
+
+def build_csv_report(habit_metrics: pd.DataFrame) -> pd.DataFrame:
+    """
+    Prepare the required 10-column weekly habit CSV.
+
+    The habit metrics query contains due entries only,
+    so scheduled and due have the same value.
+    """
+
+    if habit_metrics.empty:
+        return pd.DataFrame(columns=CSV_COLUMNS)
+
+    csv_report = habit_metrics.copy()
+
+    csv_report["due"] = csv_report["scheduled"]
+
+    csv_report["completion_rate"] = (
+        csv_report["completion_rate"].round(4)
+    )
+
+    csv_report["logging_consistency"] = (
+        csv_report["logging_consistency"].round(4)
+    )
+
+    csv_report = csv_report.sort_values(
+        "habit_id"
+    ).reset_index(drop=True)
+
+    return csv_report[CSV_COLUMNS]
+
+
+# ==================================================
+# 9. COMMAND-LINE ARGUMENTS
 # ==================================================
 
 def parse_arguments():
@@ -762,7 +962,7 @@ def parse_arguments():
 
 
 # ==================================================
-# 9. MAIN EXECUTION
+# 10. MAIN EXECUTION
 # ==================================================
 
 def main():
@@ -783,6 +983,7 @@ def main():
         engine = get_engine()
 
         # Read database as-of date first.
+
         with engine.connect() as conn:
 
             as_of = conn.execute(
@@ -790,6 +991,7 @@ def main():
             ).scalar_one()
 
         # Select reporting week.
+
         if args.week_start:
 
             week_start = args.week_start
@@ -805,6 +1007,7 @@ def main():
         print(f"Database as-of date: {as_of}")
 
         # Fetch report inputs.
+
         inputs = fetch_inputs(
             engine,
             schema,
@@ -821,11 +1024,13 @@ def main():
             return 1
 
         # Calculate habit metrics.
+
         habit_metrics = calculate_habit_metrics(
             inputs["habits"]
         )
 
-        # Build report.
+        # Build Markdown report.
+
         now = datetime.now()
 
         report = build_report(
@@ -845,6 +1050,7 @@ def main():
         # ------------------------------------------
 
         output_dir = REPORTS / schema
+
         output_dir.mkdir(
             parents=True,
             exist_ok=True
@@ -879,7 +1085,9 @@ def main():
         # Save CSV report
         # ------------------------------------------
 
-        habit_metrics.to_csv(
+        csv_report = build_csv_report(habit_metrics)
+
+        csv_report.to_csv(
             csv_path,
             index=False,
             encoding="utf-8-sig"
@@ -910,7 +1118,7 @@ def main():
 
 
 # ==================================================
-# 10. SCRIPT ENTRY POINT
+# 11. SCRIPT ENTRY POINT
 # ==================================================
 
 if __name__ == "__main__":
