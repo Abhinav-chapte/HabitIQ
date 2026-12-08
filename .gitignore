@@ -34,3 +34,4 @@ reports/weekly/habitiq/
 
 # Generated demo weekly reports
 reports/weekly/habitiq_demo/
+!templates/HabitIQ_Data_Collection_TEMPLATE.xlsx
